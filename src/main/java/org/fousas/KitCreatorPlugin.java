@@ -21,8 +21,16 @@ public final class KitCreatorPlugin extends JavaPlugin {
 
     @Override
     public void onEnable() {
+        saveDefaultConfig();
+
         NodesHook nodesHook = new NodesHook(getLogger());
-        storageService = new KitStorageService(this);
+        try {
+            storageService = new KitStorageService(this);
+        } catch (RuntimeException exception) {
+            getLogger().severe("Could not initialize KitCreator storage: " + exception.getMessage());
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
         storageService.load();
 
         KitChestItemFactory itemFactory = new KitChestItemFactory(this);
@@ -42,6 +50,7 @@ public final class KitCreatorPlugin extends JavaPlugin {
     public void onDisable() {
         if (storageService != null) {
             storageService.saveSync();
+            storageService.close();
         }
     }
 }

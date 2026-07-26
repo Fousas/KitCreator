@@ -536,7 +536,7 @@ public final class KitStorageListener implements Listener {
 
         if (slot == StorageGui.LOCK_SLOT) {
             kit.locked(!kit.locked());
-            storageService.requestSave();
+            storageService.requestSave(storage);
             Message.success(player, kit.locked() ? "Locked " + kit.name() + "." : "Unlocked " + kit.name() + ".");
             storageGui.openKitSettings(player, storage, kit);
             return;
@@ -544,7 +544,7 @@ public final class KitStorageListener implements Listener {
 
         if (slot == StorageGui.CLEAR_RESTRICTIONS_SLOT) {
             kit.clearRestrictions();
-            storageService.requestSave();
+            storageService.requestSave(storage);
             Message.success(player, "Cleared take restrictions for " + kit.name() + ".");
             storageGui.openKitSettings(player, storage, kit);
         }

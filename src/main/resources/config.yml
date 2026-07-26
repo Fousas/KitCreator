@@ -1,0 +1,15 @@
+storage:
+  # yaml = single-server local file storage.
+  # mysql = shared multi-server storage backed by MariaDB/MySQL.
+  mode: yaml
+
+  # Used only in mysql mode. Each server keeps a short local cache and refreshes
+  # from the database on this interval when it has no pending local writes.
+  cache-seconds: 5
+
+  mysql:
+    jdbc-url: "jdbc:mariadb://localhost:3306/kitcreator"
+    username: "kitcreator"
+    password: "change-me"
+    table-prefix: "kitcreator_"
+    pool-size: 5

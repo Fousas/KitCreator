@@ -114,7 +114,7 @@ public final class KitStorageCommand {
             Message.success(player, "Removed " + formatAccesses(accesses) + " from " + target.name() + ".");
         }
 
-        storageService.requestSave();
+        storageService.requestSave(storage);
     }
 
     private void updateKitTakeAccess(CommandSender sender, String action, String kitSlot, String playerName) {
@@ -154,7 +154,7 @@ public final class KitStorageCommand {
             Message.success(player, "Removed take access for " + kit.name() + ".");
         }
 
-        storageService.requestSave();
+        storageService.requestSave(storage);
     }
 
     private void sendKitAccessList(CommandSender sender, String kitSlot) {

@@ -88,7 +88,6 @@ public final class KitChestCommand {
         KitStorage storage = storageService.createTownStorage(townId, town.getName());
         ItemStack chest = itemFactory.createKitChestItem(storage.townId(), storage.townName());
         player.getInventory().addItem(chest);
-        storageService.requestSave();
         Message.success(player, "Kit chest received. Place it inside your town's home territory.");
     }
 

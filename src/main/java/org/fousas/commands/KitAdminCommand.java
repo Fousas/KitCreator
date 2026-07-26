@@ -345,7 +345,7 @@ public final class KitAdminCommand {
         }
 
         target.kit().locked(locked);
-        storageService.requestSave();
+        storageService.requestSave(target.storage());
         Message.success(sender, (locked ? "Locked " : "Unlocked ") + target.kit().name() + ".");
     }
 
@@ -360,7 +360,7 @@ public final class KitAdminCommand {
         }
 
         target.kit().clearRestrictions();
-        storageService.requestSave();
+        storageService.requestSave(target.storage());
         Message.success(sender, target.kit().name() + " is now public.");
     }
 
@@ -452,7 +452,7 @@ public final class KitAdminCommand {
             storage.revoke(player.uuid(), accesses);
             Message.success(sender, "Removed " + formatAccesses(accesses) + " from " + player.name() + ".");
         }
-        storageService.requestSave();
+        storageService.requestSave(storage);
     }
 
     private KitTarget kitTarget(CommandSender sender, String townInput, String kitSlot) {
