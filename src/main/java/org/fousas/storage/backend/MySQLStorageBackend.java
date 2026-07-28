@@ -15,12 +15,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.logging.Level;
 
-public final class MysqlStorageBackend implements StorageBackend {
+public final class MySQLStorageBackend implements StorageBackend {
     private final JavaPlugin plugin;
     private final HikariDataSource dataSource;
     private final String tableName;
 
-    public MysqlStorageBackend(JavaPlugin plugin) {
+    public MySQLStorageBackend(JavaPlugin plugin) {
         this.plugin = plugin;
         this.tableName = sanitizeTableName(plugin.getConfig().getString("storage.mysql.table-prefix", "kitcreator_")
                 + "storages");
@@ -57,7 +57,7 @@ public final class MysqlStorageBackend implements StorageBackend {
              PreparedStatement statement = connection.prepareStatement(sql);
              ResultSet resultSet = statement.executeQuery()) {
             while (resultSet.next()) {
-                StorageYamlCodec.mergeTowns(combined, StorageYamlCodec.fromPayload(resultSet.getString("payload")));
+                StorageYAMLCodec.mergeTowns(combined, StorageYAMLCodec.fromPayload(resultSet.getString("payload")));
             }
         } catch (SQLException exception) {
             throw new IllegalStateException("Could not load kit storages from MySQL.", exception);
@@ -84,7 +84,7 @@ public final class MysqlStorageBackend implements StorageBackend {
             long now = System.currentTimeMillis();
             for (KitStorageService.StorageSnapshot snapshot : snapshots) {
                 statement.setString(1, snapshot.townId().toString());
-                statement.setString(2, StorageYamlCodec.toPayload(snapshot));
+                statement.setString(2, StorageYAMLCodec.toPayload(snapshot));
                 statement.setLong(3, now);
                 statement.addBatch();
             }

@@ -17,41 +17,59 @@ import org.fousas.model.KitStorage;
 import org.fousas.model.StorageLocation;
 import org.fousas.model.StoredItem;
 import org.fousas.model.TrustedPlayer;
+import org.fousas.storage.backend.MySQLStorageBackend;
+import org.fousas.storage.backend.StorageBackend;
+import org.fousas.storage.backend.YAMLStorageBackend;
 import org.fousas.util.ItemCodec;
 
 import java.io.File;
-import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
 public final class KitStorageService {
     private final KitCreatorPlugin plugin;
-    private final File dataFile;
+    private final StorageBackend backend;
+    private final long sharedCacheTicks;
     private final Map<UUID, KitStorage> byTown = new LinkedHashMap<>();
     private final Map<StorageLocation, UUID> byLocation = new HashMap<>();
+    private final Set<UUID> dirtyTowns = Collections.synchronizedSet(new HashSet<>());
+    private final AtomicInteger activeSaves = new AtomicInteger();
     private BukkitTask pendingSave;
+    private BukkitTask refreshTask;
 
     public KitStorageService(KitCreatorPlugin plugin) {
         this.plugin = plugin;
-        this.dataFile = new File(plugin.getDataFolder(), "storages.yml");
+        String mode = plugin.getConfig().getString("storage.mode", "yaml").trim().toLowerCase();
+        this.backend = switch (mode) {
+            case "mysql", "mariadb", "db", "database" -> new MySQLStorageBackend(plugin);
+            default -> new YAMLStorageBackend(new File(plugin.getDataFolder(), "storages.yml"), plugin.getLogger());
+        };
+        this.sharedCacheTicks = Math.max(1L, plugin.getConfig().getLong("storage.cache-seconds", 5L)) * 20L;
     }
 
     public void load() {
-        if (!dataFile.exists()) {
-            return;
-        }
+        cancelRefreshTask();
+        replaceStorages(storagesFromConfig(backend.load()));
+        startRefreshTask();
+        plugin.getLogger().info("KitCreator storage backend: " + backend.name());
+    }
 
-        YamlConfiguration config = YamlConfiguration.loadConfiguration(dataFile);
+    private List<KitStorage> storagesFromConfig(YamlConfiguration config) {
+        List<KitStorage> storages = new ArrayList<>();
         ConfigurationSection root = config.getConfigurationSection("towns");
         if (root == null) {
-            return;
+            return storages;
         }
 
         for (String key : root.getKeys(false)) {
@@ -74,12 +92,21 @@ public final class KitStorageService {
                 loadKits(section.getMapList("kits"), storage);
                 loadStock(section.getMapList("stock"), storage);
                 loadCooldowns(section.getConfigurationSection("cooldowns"), storage);
-                byTown.put(townId, storage);
-                if (location != null) {
-                    byLocation.put(location, townId);
-                }
+                storages.add(storage);
             } catch (RuntimeException exception) {
                 plugin.getLogger().log(Level.WARNING, "Could not load kit storage for town " + key, exception);
+            }
+        }
+        return storages;
+    }
+
+    private void replaceStorages(List<KitStorage> storages) {
+        byTown.clear();
+        byLocation.clear();
+        for (KitStorage storage : storages) {
+            byTown.put(storage.townId(), storage);
+            if (storage.location() != null) {
+                byLocation.put(storage.location(), storage.townId());
             }
         }
     }
@@ -89,12 +116,12 @@ public final class KitStorageService {
             pendingSave.cancel();
             pendingSave = null;
         }
-        byTown.clear();
-        byLocation.clear();
+        dirtyTowns.clear();
         load();
     }
 
     public List<KitStorage> storages() {
+        refreshSharedCacheIfEmpty();
         return List.copyOf(byTown.values());
     }
 
@@ -107,17 +134,24 @@ public final class KitStorageService {
 
     public Optional<KitStorage> storageAt(StorageLocation location) {
         UUID townId = byLocation.get(location);
+        if (townId == null && backend.shared()) {
+            refreshSharedCacheSync();
+            townId = byLocation.get(location);
+        }
         return townId == null ? Optional.empty() : Optional.ofNullable(byTown.get(townId));
     }
 
     public Optional<KitStorage> storageForTown(UUID townId) {
+        if (!byTown.containsKey(townId) && backend.shared()) {
+            refreshSharedCacheSync();
+        }
         return Optional.ofNullable(byTown.get(townId));
     }
 
     public KitStorage createTownStorage(UUID townId, String townName) {
         KitStorage storage = byTown.computeIfAbsent(townId, ignored -> new KitStorage(townId, townName, null));
         storage.townName(townName);
-        requestSave();
+        requestSave(storage);
         return storage;
     }
 
@@ -128,7 +162,7 @@ public final class KitStorageService {
         storage.townName(townName);
         storage.location(location);
         byLocation.put(location, storage.townId());
-        requestSave();
+        requestSave(storage);
     }
 
     public void markRelocating(KitStorage storage) {
@@ -136,7 +170,7 @@ public final class KitStorageService {
             byLocation.remove(storage.location());
         }
         storage.location(null);
-        requestSave();
+        requestSave(storage);
     }
 
     public KitDefinition createKit(KitStorage storage,
@@ -147,14 +181,14 @@ public final class KitStorageService {
         KitDefinition kit = new KitDefinition(UUID.randomUUID().toString(), name, iconBase64,
                 cooldownSeconds, snapshot, Map.of(), false, false);
         storage.kits().add(kit);
-        requestSave();
+        requestSave(storage);
         return kit;
     }
 
     public KitDefinition deleteKit(KitStorage storage, int index) {
         KitDefinition removed = storage.kits().remove(index);
         storage.cooldowns().remove(removed.id());
-        requestSave();
+        requestSave(storage);
         return removed;
     }
 
@@ -164,7 +198,7 @@ public final class KitStorageService {
             return 0;
         }
 
-        requestSave();
+        requestSave(storage);
         return removed.size();
     }
 
@@ -177,7 +211,7 @@ public final class KitStorageService {
         if (cooldowns.isEmpty()) {
             storage.cooldowns().remove(kit.id());
         }
-        requestSave();
+        requestSave(storage);
         return true;
     }
 
@@ -218,7 +252,7 @@ public final class KitStorageService {
         }
 
         if (moved > 0) {
-            requestSave();
+            requestSave(storage);
         }
         return new DepositResult(moved);
     }
@@ -266,7 +300,7 @@ public final class KitStorageService {
         if (kit.cooldownSeconds() > 0) {
             storage.setCooldown(kit.id(), player.getUniqueId(), now + (kit.cooldownSeconds() * 1000L));
         }
-        requestSave();
+        requestSave(storage);
         return TakeResult.success();
     }
 
@@ -298,19 +332,41 @@ public final class KitStorageService {
         if (stored.empty()) {
             storage.stock().remove(itemBase64);
         }
-        requestSave();
+        requestSave(storage);
         return WithdrawResult.success(amount, 1);
     }
 
     public void requestSave() {
+        dirtyTowns.addAll(byTown.keySet());
+        scheduleSave();
+    }
+
+    public void requestSave(KitStorage storage) {
+        dirtyTowns.add(storage.townId());
+        scheduleSave();
+    }
+
+    private void scheduleSave() {
         if (pendingSave != null) {
             return;
         }
 
         pendingSave = Bukkit.getScheduler().runTaskLater(plugin, () -> {
             pendingSave = null;
-            List<StorageSnapshot> snapshot = snapshot();
-            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> writeSnapshot(snapshot));
+            Set<UUID> dirty = dirtyTownIds();
+            List<StorageSnapshot> snapshots = backend.shared() ? snapshot(dirty) : snapshot();
+            activeSaves.incrementAndGet();
+            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                try {
+                    if (backend.shared()) {
+                        backend.saveDirty(snapshots);
+                    } else {
+                        backend.saveAll(snapshots);
+                    }
+                } finally {
+                    activeSaves.decrementAndGet();
+                }
+            });
         }, 20L);
     }
 
@@ -319,7 +375,72 @@ public final class KitStorageService {
             pendingSave.cancel();
             pendingSave = null;
         }
-        writeSnapshot(snapshot());
+        dirtyTowns.clear();
+        backend.saveAll(snapshot());
+    }
+
+    public void close() {
+        cancelRefreshTask();
+        backend.close();
+    }
+
+    private Set<UUID> dirtyTownIds() {
+        synchronized (dirtyTowns) {
+            Set<UUID> dirty = new HashSet<>(dirtyTowns);
+            dirtyTowns.removeAll(dirty);
+            return dirty;
+        }
+    }
+
+    private void startRefreshTask() {
+        if (!backend.shared()) {
+            return;
+        }
+
+        refreshTask = Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, () -> {
+            if (hasPendingWrites()) {
+                return;
+            }
+
+            List<KitStorage> loaded;
+            try {
+                loaded = storagesFromConfig(backend.load());
+            } catch (RuntimeException exception) {
+                plugin.getLogger().log(Level.WARNING, "Could not refresh kit storages from shared backend.", exception);
+                return;
+            }
+
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (!hasPendingWrites()) {
+                    replaceStorages(loaded);
+                }
+            });
+        }, sharedCacheTicks, sharedCacheTicks);
+    }
+
+    private void refreshSharedCacheIfEmpty() {
+        if (backend.shared() && byTown.isEmpty()) {
+            refreshSharedCacheSync();
+        }
+    }
+
+    private void refreshSharedCacheSync() {
+        if (!backend.shared() || hasPendingWrites()) {
+            return;
+        }
+
+        replaceStorages(storagesFromConfig(backend.load()));
+    }
+
+    private boolean hasPendingWrites() {
+        return pendingSave != null || !dirtyTowns.isEmpty() || activeSaves.get() > 0;
+    }
+
+    private void cancelRefreshTask() {
+        if (refreshTask != null) {
+            refreshTask.cancel();
+            refreshTask = null;
+        }
     }
 
     private List<Integer> emptyStorageSlots(PlayerInventory inventory) {
@@ -528,96 +649,50 @@ public final class KitStorageService {
     private List<StorageSnapshot> snapshot() {
         List<StorageSnapshot> snapshots = new ArrayList<>();
         for (KitStorage storage : byTown.values()) {
-            List<TrustedSnapshot> trusted = storage.trustedPlayers().entrySet().stream()
-                    .map(entry -> new TrustedSnapshot(entry.getKey(), entry.getValue().name(),
-                            entry.getValue().permissions().isEmpty()
-                                    ? EnumSet.noneOf(KitAccess.class)
-                                    : EnumSet.copyOf(entry.getValue().permissions())))
-                    .toList();
-            List<KitSnapshot> kits = storage.kits().stream()
-                    .map(kit -> new KitSnapshot(kit.id(), kit.name(), kit.iconBase64(),
-                            kit.cooldownSeconds(), new ArrayList<>(kit.itemBase64()),
-                            kit.kitItems().stream().map(KitItem::slot).toList(),
-                            kit.allowedPlayers().entrySet().stream()
-                                    .map(entry -> new AllowedPlayerSnapshot(entry.getKey(), entry.getValue()))
-                                    .toList(),
-                            kit.restricted(),
-                            kit.locked()))
-                    .toList();
-            List<StoredItemSnapshot> stock = storage.stock().values().stream()
-                    .map(stored -> new StoredItemSnapshot(stored.itemBase64(), stored.amount()))
-                    .toList();
-            Map<String, Map<UUID, Long>> cooldowns = new LinkedHashMap<>();
-            storage.cooldowns().forEach((kitId, playerCooldowns) -> cooldowns.put(kitId, new LinkedHashMap<>(playerCooldowns)));
-            snapshots.add(new StorageSnapshot(storage.townId(), storage.townName(), storage.location(),
-                    trusted, kits, stock, cooldowns));
+            snapshots.add(snapshot(storage));
         }
         return snapshots;
     }
 
-    private void writeSnapshot(List<StorageSnapshot> snapshots) {
-        if (!plugin.getDataFolder().exists() && !plugin.getDataFolder().mkdirs()) {
-            plugin.getLogger().warning("Could not create plugin data folder.");
-            return;
+    private List<StorageSnapshot> snapshot(Set<UUID> townIds) {
+        if (townIds.isEmpty()) {
+            return List.of();
         }
 
-        YamlConfiguration config = new YamlConfiguration();
-        for (StorageSnapshot storage : snapshots) {
-            String path = "towns." + storage.townId();
-            config.set(path + ".town-name", storage.townName());
-            config.set(path + ".location", storage.location() == null ? null : storage.location().toKey());
-
-            for (TrustedSnapshot trusted : storage.trusted()) {
-                String trustedPath = path + ".trusted." + trusted.playerId();
-                config.set(trustedPath + ".name", trusted.name());
-                config.set(trustedPath + ".permissions", trusted.accesses().stream().map(Enum::name).toList());
-            }
-
-            List<Map<String, Object>> kitMaps = new ArrayList<>();
-            for (KitSnapshot kit : storage.kits()) {
-                Map<String, Object> kitMap = new LinkedHashMap<>();
-                kitMap.put("id", kit.id());
-                kitMap.put("name", kit.name());
-                kitMap.put("icon", kit.iconBase64());
-                kitMap.put("cooldown-seconds", kit.cooldownSeconds());
-                kitMap.put("restricted", kit.restricted());
-                kitMap.put("locked", kit.locked());
-                kitMap.put("items", kit.itemBase64());
-                kitMap.put("item-slots", kit.itemSlots());
-                List<Map<String, String>> allowed = new ArrayList<>();
-                for (AllowedPlayerSnapshot allowedPlayer : kit.allowedPlayers()) {
-                    Map<String, String> allowedMap = new LinkedHashMap<>();
-                    allowedMap.put("uuid", allowedPlayer.playerId().toString());
-                    allowedMap.put("name", allowedPlayer.name());
-                    allowed.add(allowedMap);
-                }
-                kitMap.put("allowed-players", allowed);
-                kitMaps.add(kitMap);
-            }
-            config.set(path + ".kits", kitMaps);
-
-            List<Map<String, Object>> stockMaps = new ArrayList<>();
-            for (StoredItemSnapshot item : storage.stock()) {
-                Map<String, Object> stockMap = new LinkedHashMap<>();
-                stockMap.put("item", item.itemBase64());
-                stockMap.put("amount", item.amount());
-                stockMaps.add(stockMap);
-            }
-            config.set(path + ".stock", stockMaps);
-
-            for (Map.Entry<String, Map<UUID, Long>> kitCooldown : storage.cooldowns().entrySet()) {
-                for (Map.Entry<UUID, Long> playerCooldown : kitCooldown.getValue().entrySet()) {
-                    config.set(path + ".cooldowns." + kitCooldown.getKey() + "." + playerCooldown.getKey(),
-                            playerCooldown.getValue());
-                }
+        List<StorageSnapshot> snapshots = new ArrayList<>();
+        for (UUID townId : townIds) {
+            KitStorage storage = byTown.get(townId);
+            if (storage != null) {
+                snapshots.add(snapshot(storage));
             }
         }
+        return snapshots;
+    }
 
-        try {
-            config.save(dataFile);
-        } catch (IOException exception) {
-            plugin.getLogger().log(Level.SEVERE, "Could not save kit storages.", exception);
-        }
+    private StorageSnapshot snapshot(KitStorage storage) {
+        List<TrustedSnapshot> trusted = storage.trustedPlayers().entrySet().stream()
+                .map(entry -> new TrustedSnapshot(entry.getKey(), entry.getValue().name(),
+                        entry.getValue().permissions().isEmpty()
+                                ? EnumSet.noneOf(KitAccess.class)
+                                : EnumSet.copyOf(entry.getValue().permissions())))
+                .toList();
+        List<KitSnapshot> kits = storage.kits().stream()
+                .map(kit -> new KitSnapshot(kit.id(), kit.name(), kit.iconBase64(),
+                        kit.cooldownSeconds(), new ArrayList<>(kit.itemBase64()),
+                        kit.kitItems().stream().map(KitItem::slot).toList(),
+                        kit.allowedPlayers().entrySet().stream()
+                                .map(entry -> new AllowedPlayerSnapshot(entry.getKey(), entry.getValue()))
+                                .toList(),
+                        kit.restricted(),
+                        kit.locked()))
+                .toList();
+        List<StoredItemSnapshot> stock = storage.stock().values().stream()
+                .map(stored -> new StoredItemSnapshot(stored.itemBase64(), stored.amount()))
+                .toList();
+        Map<String, Map<UUID, Long>> cooldowns = new LinkedHashMap<>();
+        storage.cooldowns().forEach((kitId, playerCooldowns) -> cooldowns.put(kitId, new LinkedHashMap<>(playerCooldowns)));
+        return new StorageSnapshot(storage.townId(), storage.townName(), storage.location(),
+                trusted, kits, stock, cooldowns);
     }
 
     public record DepositResult(int movedItems) {
@@ -678,7 +753,7 @@ public final class KitStorageService {
         EMPTY_KIT
     }
 
-    private record StorageSnapshot(UUID townId,
+    public record StorageSnapshot(UUID townId,
                                    String townName,
                                    StorageLocation location,
                                    List<TrustedSnapshot> trusted,
@@ -687,13 +762,13 @@ public final class KitStorageService {
                                    Map<String, Map<UUID, Long>> cooldowns) {
     }
 
-    private record TrustedSnapshot(UUID playerId, String name, EnumSet<KitAccess> accesses) {
+    public record TrustedSnapshot(UUID playerId, String name, EnumSet<KitAccess> accesses) {
     }
 
     private record ItemPlacement(int slot, ItemStack item) {
     }
 
-    private record KitSnapshot(String id,
+    public record KitSnapshot(String id,
                                String name,
                                String iconBase64,
                                int cooldownSeconds,
@@ -704,9 +779,9 @@ public final class KitStorageService {
                                boolean locked) {
     }
 
-    private record AllowedPlayerSnapshot(UUID playerId, String name) {
+    public record AllowedPlayerSnapshot(UUID playerId, String name) {
     }
 
-    private record StoredItemSnapshot(String itemBase64, long amount) {
+    public record StoredItemSnapshot(String itemBase64, long amount) {
     }
 }

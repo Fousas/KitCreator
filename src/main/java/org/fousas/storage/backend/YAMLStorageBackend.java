@@ -9,11 +9,11 @@ import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-public final class YamlStorageBackend implements StorageBackend {
+public final class YAMLStorageBackend implements StorageBackend {
     private final File dataFile;
     private final Logger logger;
 
-    public YamlStorageBackend(File dataFile, Logger logger) {
+    public YAMLStorageBackend(File dataFile, Logger logger) {
         this.dataFile = dataFile;
         this.logger = logger;
     }
@@ -41,7 +41,7 @@ public final class YamlStorageBackend implements StorageBackend {
         }
 
         try {
-            StorageYamlCodec.toConfig(snapshots).save(dataFile);
+            StorageYAMLCodec.toConfig(snapshots).save(dataFile);
         } catch (IOException exception) {
             logger.log(Level.SEVERE, "Could not save kit storages.", exception);
         }

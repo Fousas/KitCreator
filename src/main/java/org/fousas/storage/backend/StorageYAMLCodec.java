@@ -11,8 +11,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-public final class StorageYamlCodec {
-    private StorageYamlCodec() {
+public final class StorageYAMLCodec {
+    private StorageYAMLCodec() {
     }
 
     public static YamlConfiguration toConfig(List<KitStorageService.StorageSnapshot> snapshots) {
