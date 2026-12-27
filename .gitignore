@@ -1,0 +1,24 @@
+# Gradle and build output
+.gradle/
+build/
+out/
+
+# Test server created by `gradlew runServer`
+run/
+
+# Personal IntelliJ files
+.idea/workspace.xml
+.idea/shelf/
+*.iws
+
+# Java crash and log files
+*.class
+*.log
+hs_err_pid*
+replay_pid*
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Do not ignore *.jar: libs/nodes.jar and the Gradle wrapper jar belong in the repository.

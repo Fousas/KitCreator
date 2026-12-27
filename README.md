@@ -4,14 +4,36 @@ KitCreator is a lightweight Paper 26.2 plugin that adds one protected kit storag
 
 The kit chest is a special ender chest item with plugin data attached to it. Normal ender chests are not affected. When a town leader places the special chest, that town gets a shared kit storage where players can deposit matching kit items, take complete kits, and, if trusted, manage kits and stored items.
 
+## Features
+
+- One shared kit chest per town with up to 9 kits, shown with a floating **Kit & Deposit** name in bold gold.
+- Kits work with items at any durability. The most durable copies are handed out first.
+- One command updates every stored copy of a custom item after you change it in its plugin.
+- Per-kit cooldowns, locks and take allow-lists, plus per-player chest permissions.
+- YAML storage for a single server, or MySQL/MariaDB for a network.
+
 ## Requirements
 
 - Paper 26.2
 - Java 25
-- Nodes plugin
-- `libs/nodes.jar` available at compile time
+- The Nodes plugin installed on the server
+
+## Installation
+
+1. Put the Nodes jar and `KitCreator-1.0.jar` in the server's `plugins` folder.
+2. Start the server once to create `plugins/KitCreator/config.yml`.
+3. Change the config if needed and restart.
+
+### Upgrading From 1.21.11
+
+Stored items are converted to the new item format when they are loaded, so old stock keeps working.
+
+- Back up `plugins/KitCreator` (and the database in MySQL mode) first. Items saved by 26.2 cannot be read by 1.21.11 again.
+- In MySQL mode, upgrade every server that shares the database at the same time.
 
 ## Building
+
+The build needs JDK 25 and `libs/nodes.jar`, the Nodes plugin jar that the code compiles against.
 
 ```bash
 ./gradlew build
@@ -70,6 +92,8 @@ If you already have production data in YAML mode, switch to MySQL only after mig
 5. Players can open the chest only if Nodes says they have chest access in that land.
 6. The leader can relocate the chest through the Relocate button inside the GUI.
 
+A floating **Kit & Deposit** name is shown above the placed chest and disappears when the chest is relocated.
+
 If the placed block is lost or removed without using Relocate, `/kitchest` can give the leader a replacement item while keeping the saved kits and stored items, as long as the saved block is no longer intact.
 
 ## GUI Features
@@ -84,30 +108,9 @@ The main kit chest GUI shows up to 9 kits plus management buttons.
 - Relocate: removes the placed chest and gives the special chest item back to the town leader.
 - Deposit: deposits matching kit items from the player's upper inventory rows.
 
-A floating **Kit & Deposit** name in bold gold is shown above every placed kit chest.
-
 Deposit scans only the 3 upper inventory rows, not the hotbar, armor, or offhand. It only deposits items that are part of at least one saved kit.
 
-## Durability
-
-Items that only differ in durability (or anvil repair cost) count as the same item for a kit. Deposit accepts them at any durability, and taking a kit hands out the most durable stored copies first. Players receive the stored items as they are, so taking a kit never repairs anything. Enchantments, names and everything else still have to match.
-
-## Updating Changed Custom Items
-
-Stored items are full copies, so changing an item in a custom item plugin does not change them by itself. After editing the item, get the new version from that plugin, hold it in your main hand and run:
-
-```text
-/kca item update
-/kca item update confirm
-```
-
-The first command only shows what would change. The second rewrites every old version with the same custom item id, in the storage and kits of every town. Amounts and durability are kept; everything else, including enchantments, comes from the new item. A backup is written to the `backups` folder in the plugin folder first.
-
-This reads the data on the item instead of using each plugin's API. `/kca item info` shows which keys were recognised; if the id is missing, add its key under `custom-items.id-keys` in `config.yml`. For an item with no id at all, hold the new version in your main hand and the old one in your off hand and use `/kca item replace` followed by `/kca item replace confirm`.
-
-In MySQL mode, run this once while players are not using kit chests on other servers.
-
-Withdraw gives one stack per click for stackable items, or one item per click for unstackable items. Withdrawals use normal inventory storage slots, including the hotbar, but exclude armor and offhand.
+Withdraw gives one stack per click for stackable items, or one item per click for unstackable items. Withdrawals use normal inventory storage slots, including the hotbar, but exclude armor and offhand. Copies with different durability are listed separately, most durable first.
 
 ## Kit Creation
 
@@ -131,6 +134,54 @@ x1 Sword
 New kits are public by default. A manager can run `/ks kitallow <kit slot> <player>` to make that kit restricted and allow that player. More players can be added later. The Clear Restrictions button makes the kit public again.
 
 Locked kits cannot be taken by normal players until unlocked. Town leaders and players with Manage permission can still manage and take kits.
+
+## Durability
+
+Items that only differ in durability or anvil repair cost count as the same item for a kit.
+
+- Deposit accepts them at any durability.
+- Taking a kit hands out the most durable stored copies first.
+- Players receive the stored items as they are, so taking a kit never repairs anything.
+- Enchantments, names and everything else still have to match.
+
+Custom durability from item plugins is handled too. The stored number is read as the durability **remaining**, and the item's lore is ignored when matching because it usually shows that number.
+
+## Updating Changed Custom Items
+
+Stored items are full copies, so changing an item in a custom item plugin does not change them by itself. After editing the item:
+
+1. Get the new version of the item from its plugin and hold it in your main hand.
+2. Run `/kca item update` to see what would change.
+3. Run `/kca item update confirm` within 60 seconds to apply it.
+
+This rewrites every old version with the same custom item id, in the stock and kits of every town. Amounts and durability are kept. Everything else, including enchantments, comes from the new item. Check the preview: it lists the names of the items that will be replaced.
+
+In MySQL mode, run this while players are not using kit chests on other servers.
+
+### Backups
+
+Before applying a change, the plugin writes `plugins/KitCreator/backups/before-item-update-<time>.yml`. In YAML mode you can undo the update by stopping the server and replacing `storages.yml` with that file. This also undoes any deposits and kit takes made after the update.
+
+### How Items Are Recognised
+
+KitCreator reads the data on the item instead of using each plugin's API, so it does not depend on a particular custom item plugin. It recognises keys by name, such as `id`, `type`, `durability` and `uuid`. This has not been tested against every plugin, so check yours once:
+
+1. Hold one of its items and run `/kca item info`.
+2. If no custom item id is found, or a durability key is missing, add the key to `config.yml`:
+
+```yaml
+custom-items:
+  # Keys that say which custom item it is.
+  id-keys: []
+  # Keys that hold remaining custom durability.
+  durability-keys: []
+  # Other keys that differ between copies of the same item.
+  ignored-keys: []
+```
+
+3. Run `/kca reload`.
+
+For an item with no id at all, hold the new version in your main hand and the old one in your off hand, then run `/kca item replace` followed by `/kca item replace confirm`.
 
 ## Blocked Kit Items
 
@@ -186,7 +237,7 @@ Admin root command:
 | `/kca item info` | Shows the custom item keys found on the held item. |
 | `/kca item update [confirm]` | Updates all stored copies of the held custom item to this version. |
 | `/kca item replace [confirm]` | Replaces the item in your off hand with the one in your main hand, everywhere. |
-| `/kca reload` | Reloads storage data. |
+| `/kca reload` | Reloads storage data and the `custom-items` settings. Other config changes need a restart. |
 | `/kca save` | Forces storage data to save. |
 
 ## Permissions
@@ -210,7 +261,7 @@ Admin root command:
 | `kitcreator.admin.public` | op | Allows clearing kit take restrictions. |
 | `kitcreator.admin.trust` | op | Allows editing trusted kit chest permissions. |
 | `kitcreator.admin.cooldown` | op | Allows resetting kit cooldowns. |
-| `kitcreator.admin.items` | op | Allows updating stored custom items. |
+| `kitcreator.admin.items` | op | Allows using the `/kca item` commands. |
 
 ## Trusted Kit Chest Permissions
 
