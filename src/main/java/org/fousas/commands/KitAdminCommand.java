@@ -155,6 +155,7 @@ public final class KitAdminCommand {
         Message.info(sender, "/kca lock|unlock|public <town> <kit slot>");
         Message.info(sender, "/kca cooldown reset <town> <kit slot> <player|all>");
         Message.info(sender, "/kca trust list|grant|revoke <town> [player] [permission]");
+        Message.info(sender, "/kca item info|update|replace");
         Message.info(sender, "/kca reload");
         Message.info(sender, "/kca save");
     }

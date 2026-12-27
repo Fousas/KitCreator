@@ -10,6 +10,7 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.scheduler.BukkitTask;
 import org.fousas.KitCreatorPlugin;
+import org.fousas.gui.StorageGui;
 import org.fousas.model.KitAccess;
 import org.fousas.model.KitDefinition;
 import org.fousas.model.KitItem;
@@ -19,10 +20,13 @@ import org.fousas.model.StoredItem;
 import org.fousas.model.TrustedPlayer;
 import org.fousas.storage.backend.MySQLStorageBackend;
 import org.fousas.storage.backend.StorageBackend;
+import org.fousas.storage.backend.StorageYAMLCodec;
 import org.fousas.storage.backend.YAMLStorageBackend;
 import org.fousas.util.ItemCodec;
+import org.fousas.util.ItemMatcher;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -32,6 +36,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -39,6 +44,7 @@ import java.util.logging.Level;
 
 public final class KitStorageService {
     private final KitCreatorPlugin plugin;
+    private final ItemMatcher matcher;
     private final StorageBackend backend;
     private final long sharedCacheTicks;
     private final Map<UUID, KitStorage> byTown = new LinkedHashMap<>();
@@ -48,7 +54,8 @@ public final class KitStorageService {
     private BukkitTask pendingSave;
     private BukkitTask refreshTask;
 
-    public KitStorageService(KitCreatorPlugin plugin) {
+    public KitStorageService(KitCreatorPlugin plugin, ItemMatcher matcher) {
+        this.matcher = matcher;
         this.plugin = plugin;
         String mode = plugin.getConfig().getString("storage.mode", "yaml").trim().toLowerCase();
         this.backend = switch (mode) {
@@ -112,6 +119,8 @@ public final class KitStorageService {
     }
 
     public void reload() {
+        plugin.reloadConfig();
+        matcher.reload();
         if (pendingSave != null) {
             pendingSave.cancel();
             pendingSave = null;
@@ -216,14 +225,14 @@ public final class KitStorageService {
     }
 
     public DepositResult depositKitItems(Player player, KitStorage storage) {
-        Map<String, Boolean> acceptedSignatures = new HashMap<>();
+        Set<Object> acceptedKinds = new HashSet<>();
         for (KitDefinition kit : storage.kits()) {
-            for (String signature : kit.requiredAmounts().keySet()) {
-                acceptedSignatures.put(signature, true);
+            for (ItemStack item : kit.items()) {
+                acceptedKinds.add(matcher.kind(item));
             }
         }
 
-        if (acceptedSignatures.isEmpty()) {
+        if (acceptedKinds.isEmpty()) {
             return new DepositResult(0);
         }
 
@@ -235,18 +244,12 @@ public final class KitStorageService {
                 continue;
             }
 
-            String signature = ItemCodec.signature(item);
-            if (!acceptedSignatures.containsKey(signature)) {
+            if (!acceptedKinds.contains(matcher.kind(item))) {
                 continue;
             }
 
-            storage.stock().compute(signature, (ignored, existing) -> {
-                if (existing == null) {
-                    return new StoredItem(signature, item.getAmount());
-                }
-                existing.add(item.getAmount());
-                return existing;
-            });
+            // Stock is kept per exact item, so each copy keeps its own durability.
+            addStock(storage.stock(), ItemCodec.signature(item), item.getAmount());
             moved += item.getAmount();
             inventory.setItem(slot, null);
         }
@@ -272,21 +275,18 @@ public final class KitStorageService {
             return TakeResult.cooldown((remainingMillis + 999L) / 1000L);
         }
 
-        Map<String, Integer> required = kit.requiredAmounts();
-        for (Map.Entry<String, Integer> entry : required.entrySet()) {
-            StoredItem stored = storage.stock().get(entry.getKey());
-            if (stored == null || stored.amount() < entry.getValue()) {
-                return TakeResult.notEnoughStock();
-            }
+        KitSelection selection = selectStock(storage, kit).orElse(null);
+        if (selection == null) {
+            return TakeResult.notEnoughStock();
         }
 
         PlayerInventory inventory = player.getInventory();
-        List<ItemPlacement> placements = placementPlan(inventory, kit.kitItems()).orElse(null);
+        List<ItemPlacement> placements = placementPlan(inventory, selection.items()).orElse(null);
         if (placements == null) {
             return TakeResult.noSpace();
         }
 
-        for (Map.Entry<String, Integer> entry : required.entrySet()) {
+        for (Map.Entry<String, Long> entry : selection.used().entrySet()) {
             StoredItem stored = storage.stock().get(entry.getKey());
             stored.remove(entry.getValue());
             if (stored.amount() <= 0L) {
@@ -402,9 +402,9 @@ public final class KitStorageService {
                 return;
             }
 
-            List<KitStorage> loaded;
+            YamlConfiguration loaded;
             try {
-                loaded = storagesFromConfig(backend.load());
+                loaded = backend.load();
             } catch (RuntimeException exception) {
                 plugin.getLogger().log(Level.WARNING, "Could not refresh kit storages from shared backend.", exception);
                 return;
@@ -412,7 +412,7 @@ public final class KitStorageService {
 
             Bukkit.getScheduler().runTask(plugin, () -> {
                 if (!hasPendingWrites()) {
-                    replaceStorages(loaded);
+                    replaceStorages(storagesFromConfig(loaded));
                 }
             });
         }, sharedCacheTicks, sharedCacheTicks);
@@ -454,24 +454,71 @@ public final class KitStorageService {
         return slots;
     }
 
-    private Optional<List<ItemPlacement>> placementPlan(PlayerInventory inventory, List<KitItem> kitItems) {
+    /**
+     * Picks the stored items that would make up the kit, most durable first. The player receives
+     * these stored items, not the kit's saved copies, so wear is never repaired.
+     */
+    private Optional<KitSelection> selectStock(KitStorage storage, KitDefinition kit) {
+        Map<Object, List<ItemStack>> stockByKind = new HashMap<>();
+        for (StoredItem stored : storage.stock().values()) {
+            ItemStack item = ItemCodec.decode(stored.itemBase64());
+            stockByKind.computeIfAbsent(matcher.kind(item), ignored -> new ArrayList<>()).add(item);
+        }
+        stockByKind.values().forEach(items -> items.sort(matcher.mostDurableFirst()));
+
+        List<SelectedItem> selected = new ArrayList<>();
+        Map<String, Long> used = new HashMap<>();
+        for (KitItem kitItem : kit.kitItems()) {
+            ItemStack wanted = ItemCodec.decode(kitItem.itemBase64());
+            int missing = wanted.getAmount();
+            int slot = kitItem.slot();
+            for (ItemStack candidate : stockByKind.getOrDefault(matcher.kind(wanted), List.of())) {
+                String signature = ItemCodec.signature(candidate);
+                StoredItem stored = storage.stock().get(signature);
+                if (stored == null) {
+                    continue;
+                }
+                long available = stored.amount() - used.getOrDefault(signature, 0L);
+                int amount = (int) Math.min(missing, available);
+                if (amount <= 0) {
+                    continue;
+                }
+
+                ItemStack item = candidate.clone();
+                item.setAmount(amount);
+                selected.add(new SelectedItem(slot, item));
+                used.merge(signature, (long) amount, Long::sum);
+                missing -= amount;
+                // Items that differ cannot share a stack; the rest goes into any free slot.
+                slot = KitItem.FLOATING_SLOT;
+                if (missing == 0) {
+                    break;
+                }
+            }
+            if (missing > 0) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(new KitSelection(selected, used));
+    }
+
+    private Optional<List<ItemPlacement>> placementPlan(PlayerInventory inventory, List<SelectedItem> selected) {
         List<ItemPlacement> placements = new ArrayList<>();
         List<ItemStack> floatingItems = new ArrayList<>();
         List<Integer> reservedSlots = new ArrayList<>();
 
-        for (KitItem kitItem : kitItems) {
-            ItemStack item = ItemCodec.decode(kitItem.itemBase64());
-            if (kitItem.floating()) {
-                floatingItems.add(item);
+        for (SelectedItem selectedItem : selected) {
+            if (selectedItem.slot() < 0) {
+                floatingItems.add(selectedItem.item());
                 continue;
             }
 
-            if (reservedSlots.contains(kitItem.slot()) || !isKitSlotEmpty(inventory, kitItem.slot())) {
+            if (reservedSlots.contains(selectedItem.slot()) || !isKitSlotEmpty(inventory, selectedItem.slot())) {
                 return Optional.empty();
             }
 
-            reservedSlots.add(kitItem.slot());
-            placements.add(new ItemPlacement(kitItem.slot(), item));
+            reservedSlots.add(selectedItem.slot());
+            placements.add(new ItemPlacement(selectedItem.slot(), selectedItem.item()));
         }
 
         List<Integer> emptySlots = emptyStorageSlots(inventory).stream()
@@ -553,9 +600,147 @@ public final class KitStorageService {
             Object amountRaw = stockMap.get("amount");
             long amount = amountRaw instanceof Number number ? number.longValue() : 0L;
             if (amount > 0) {
-                storage.stock().put(item, new StoredItem(item, amount));
+                addStock(storage.stock(), currentFormat(item), amount);
             }
         }
+    }
+
+    /**
+     * Items saved by an older Minecraft version serialize differently now. Rewriting them on load
+     * lets old stock and newly deposited copies be recognised as the same item.
+     */
+    private String currentFormat(String itemBase64) {
+        try {
+            return ItemCodec.signature(ItemCodec.decode(itemBase64));
+        } catch (RuntimeException exception) {
+            plugin.getLogger().log(Level.WARNING, "Could not read a stored item; keeping it unchanged.", exception);
+            return itemBase64;
+        }
+    }
+
+    private static void addStock(Map<String, StoredItem> stock, String signature, long amount) {
+        stock.compute(signature, (ignored, existing) -> {
+            if (existing == null) {
+                return new StoredItem(signature, amount);
+            }
+            existing.add(amount);
+            return existing;
+        });
+    }
+
+    /**
+     * Replaces old versions of an item, in stock and in kits of every town, with the version of
+     * {@code template}. Each copy keeps its amount and durability. With {@code apply} false nothing
+     * is changed and the result only describes what would happen.
+     */
+    public ItemUpdate updateItems(Predicate<ItemStack> isOldVersion, ItemStack template, boolean apply) {
+        refreshSharedCacheSync();
+        if (apply) {
+            backup();
+        }
+
+        Map<String, Long> found = new LinkedHashMap<>();
+        int kitCount = 0;
+        int townCount = 0;
+        long differentEnchantments = 0;
+        for (KitStorage storage : byTown.values()) {
+            boolean changed = false;
+
+            Map<String, StoredItem> stock = new LinkedHashMap<>();
+            for (StoredItem stored : storage.stock().values()) {
+                ItemStack old = readable(stored.itemBase64());
+                String updated = old == null ? null : updatedSignature(old, isOldVersion, template);
+                if (updated == null) {
+                    addStock(stock, stored.itemBase64(), stored.amount());
+                    continue;
+                }
+
+                changed = true;
+                found.merge(ItemCodec.displayName(old), stored.amount(), Long::sum);
+                if (!old.getEnchantments().equals(template.getEnchantments())) {
+                    differentEnchantments += stored.amount();
+                }
+                addStock(stock, updated, stored.amount());
+            }
+
+            for (KitDefinition kit : storage.kits()) {
+                List<KitItem> items = new ArrayList<>();
+                List<ItemStack> replaced = new ArrayList<>();
+                for (KitItem kitItem : kit.kitItems()) {
+                    ItemStack old = readable(kitItem.itemBase64());
+                    if (old == null || updatedSignature(old, isOldVersion, template) == null) {
+                        items.add(kitItem);
+                        continue;
+                    }
+                    replaced.add(old);
+                    items.add(new KitItem(kitItem.slot(), ItemCodec.encode(matcher.upgrade(old, template))));
+                }
+                if (replaced.isEmpty()) {
+                    continue;
+                }
+
+                changed = true;
+                kitCount++;
+                if (apply) {
+                    updateIcon(kit, replaced, template);
+                    kit.replaceItems(items);
+                }
+            }
+
+            if (changed) {
+                townCount++;
+                if (apply) {
+                    storage.stock().clear();
+                    storage.stock().putAll(stock);
+                    requestSave(storage);
+                }
+            }
+        }
+        return new ItemUpdate(found, kitCount, townCount, differentEnchantments);
+    }
+
+    /** The new form of this item, or null if it is not an old version or is already current. */
+    private String updatedSignature(ItemStack old, Predicate<ItemStack> isOldVersion, ItemStack template) {
+        if (!isOldVersion.test(old)) {
+            return null;
+        }
+        String updated = ItemCodec.signature(matcher.upgrade(old, template));
+        return updated.equals(ItemCodec.signature(old)) ? null : updated;
+    }
+
+    private ItemStack readable(String itemBase64) {
+        try {
+            return ItemCodec.decode(itemBase64);
+        } catch (RuntimeException exception) {
+            return null;
+        }
+    }
+
+    private void updateIcon(KitDefinition kit, List<ItemStack> replaced, ItemStack template) {
+        ItemStack icon = readable(kit.iconBase64());
+        if (icon == null) {
+            return;
+        }
+        // Only an icon that was copied from one of the replaced items follows it.
+        for (ItemStack old : replaced) {
+            if (StorageGui.modelOnlyIcon(old).isSimilar(icon)) {
+                kit.iconBase64(ItemCodec.encode(StorageGui.modelOnlyIcon(template)));
+                return;
+            }
+        }
+    }
+
+    private void backup() {
+        File file = new File(plugin.getDataFolder(), "backups/before-item-update-" + System.currentTimeMillis() + ".yml");
+        try {
+            StorageYAMLCodec.toConfig(snapshot()).save(file);
+        } catch (IOException exception) {
+            throw new IllegalStateException("Could not write a backup, so no items were changed.", exception);
+        }
+    }
+
+    public List<KitStorage> cachedStorages() {
+        return List.copyOf(byTown.values());
     }
 
     private void loadCooldowns(ConfigurationSection section, KitStorage storage) {
@@ -763,6 +948,12 @@ public final class KitStorageService {
     }
 
     public record TrustedSnapshot(UUID playerId, String name, EnumSet<KitAccess> accesses) {
+    }
+
+    private record SelectedItem(int slot, ItemStack item) {
+    }
+
+    private record KitSelection(List<SelectedItem> items, Map<String, Long> used) {
     }
 
     private record ItemPlacement(int slot, ItemStack item) {

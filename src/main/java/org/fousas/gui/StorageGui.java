@@ -2,7 +2,6 @@ package org.fousas.gui;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
-import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
@@ -16,12 +15,12 @@ import org.fousas.model.KitStorage;
 import org.fousas.model.KitViewMode;
 import org.fousas.model.StoredItem;
 import org.fousas.util.ItemCodec;
+import org.fousas.util.ItemMatcher;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 public final class StorageGui {
@@ -41,6 +40,12 @@ public final class StorageGui {
     public static final int WITHDRAW_PREV_SLOT = 45;
     public static final int WITHDRAW_BACK_SLOT = 49;
     public static final int WITHDRAW_NEXT_SLOT = 53;
+
+    private final ItemMatcher matcher;
+
+    public StorageGui(ItemMatcher matcher) {
+        this.matcher = matcher;
+    }
 
     public void openMain(Player player, KitStorage storage) {
         Inventory inventory = Bukkit.createInventory(new KitInventoryHolder(storage.townId(), KitViewMode.MAIN),
@@ -152,12 +157,12 @@ public final class StorageGui {
     }
 
     private List<Component> kitLore(KitDefinition kit) {
-        Map<String, KitLine> lines = new LinkedHashMap<>();
+        Map<Object, KitLine> lines = new LinkedHashMap<>();
         for (ItemStack item : kit.items()) {
-            String signature = ItemCodec.signature(item);
-            lines.compute(signature, (ignored, existing) -> {
+            Object kind = matcher.kind(item);
+            lines.compute(kind, (ignored, existing) -> {
                 if (existing == null) {
-                    return new KitLine(item.getAmount(), itemName(item));
+                    return new KitLine(item.getAmount(), ItemCodec.displayName(item));
                 }
                 existing.add(item.getAmount());
                 return existing;
@@ -172,9 +177,14 @@ public final class StorageGui {
     }
 
     public List<StoredItem> storedItems(KitStorage storage) {
+        Comparator<ItemStack> durability = matcher.mostDurableFirst();
         return storage.stock().values().stream()
                 .filter(item -> item.amount() > 0L)
-                .sorted(Comparator.comparing(item -> itemName(ItemCodec.decode(item.itemBase64()))))
+                .map(item -> Map.entry(item, ItemCodec.decode(item.itemBase64())))
+                .sorted(Comparator
+                        .comparing((Map.Entry<StoredItem, ItemStack> entry) -> ItemCodec.displayName(entry.getValue()))
+                        .thenComparing(Map.Entry::getValue, durability))
+                .map(Map.Entry::getKey)
                 .toList();
     }
 
@@ -224,23 +234,6 @@ public final class StorageGui {
         return item;
     }
 
-    private String itemName(ItemStack item) {
-        ItemMeta meta = item.getItemMeta();
-        if (meta != null && meta.hasDisplayName()) {
-            return PlainTextComponentSerializer.plainText().serialize(meta.displayName());
-        }
-        if (meta != null && meta.hasItemName()) {
-            return PlainTextComponentSerializer.plainText().serialize(meta.itemName());
-        }
-        String raw = item.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
-        String[] words = raw.split(" ");
-        for (int i = 0; i < words.length; i++) {
-            if (!words[i].isEmpty()) {
-                words[i] = Character.toUpperCase(words[i].charAt(0)) + words[i].substring(1);
-            }
-        }
-        return String.join(" ", words);
-    }
 
     private static final class KitLine {
         private int amount;

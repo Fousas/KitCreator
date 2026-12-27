@@ -12,9 +12,9 @@ import java.util.UUID;
 public final class KitDefinition {
     private final String id;
     private final String name;
-    private final String iconBase64;
+    private String iconBase64;
     private final int cooldownSeconds;
-    private final List<KitItem> kitItems;
+    private List<KitItem> kitItems;
     private final Map<UUID, String> allowedPlayers;
     private boolean restricted;
     private boolean locked;
@@ -103,6 +103,14 @@ public final class KitDefinition {
         allowedPlayers.clear();
     }
 
+    public void iconBase64(String iconBase64) {
+        this.iconBase64 = iconBase64;
+    }
+
+    public void replaceItems(List<KitItem> items) {
+        this.kitItems = List.copyOf(items);
+    }
+
     public List<ItemStack> items() {
         List<ItemStack> items = new ArrayList<>();
         for (KitItem kitItem : kitItems) {
@@ -111,13 +119,4 @@ public final class KitDefinition {
         return items;
     }
 
-    public Map<String, Integer> requiredAmounts() {
-        Map<String, Integer> required = new LinkedHashMap<>();
-        for (KitItem kitItem : kitItems) {
-            ItemStack item = ItemCodec.decode(kitItem.itemBase64());
-            String signature = ItemCodec.signature(item);
-            required.merge(signature, item.getAmount(), Integer::sum);
-        }
-        return required;
-    }
 }

@@ -13,3 +13,15 @@ storage:
     password: "change-me"
     table-prefix: "kitcreator_"
     pool-size: 5
+
+# Custom items (Oraxen, Nexo, ItemsAdder, MMOItems, ...) are recognised from the data on the item,
+# by key names such as "id", "type", "durability" and "uuid". These lists are only needed if a plugin
+# names its keys differently. Use /kca item info to see what was found on the item you are holding.
+# A key can be written as its name or as the full path that command shows.
+custom-items:
+  # Keys that say which custom item it is. Used by /kca item update.
+  id-keys: []
+  # Keys that hold remaining custom durability.
+  durability-keys: []
+  # Other keys that differ between copies of the same item.
+  ignored-keys: []

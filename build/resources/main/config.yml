@@ -1,0 +1,27 @@
+storage:
+  # yaml = single-server local file storage.
+  # mysql = shared multi-server storage backed by MariaDB/MySQL.
+  mode: yaml
+
+  # Used only in mysql mode. Each server keeps a short local cache and refreshes
+  # from the database on this interval when it has no pending local writes.
+  cache-seconds: 5
+
+  mysql:
+    jdbc-url: "jdbc:mariadb://localhost:3306/kitcreator"
+    username: "kitcreator"
+    password: "change-me"
+    table-prefix: "kitcreator_"
+    pool-size: 5
+
+# Custom items (Oraxen, Nexo, ItemsAdder, MMOItems, ...) are recognised from the data on the item,
+# by key names such as "id", "type", "durability" and "uuid". These lists are only needed if a plugin
+# names its keys differently. Use /kca item info to see what was found on the item you are holding.
+# A key can be written as its name or as the full path that command shows.
+custom-items:
+  # Keys that say which custom item it is. Used by /kca item update.
+  id-keys: []
+  # Keys that hold remaining custom durability.
+  durability-keys: []
+  # Other keys that differ between copies of the same item.
+  ignored-keys: []

@@ -1,7 +1,7 @@
 name: KitCreator
 version: '1.0'
 main: org.fousas.KitCreatorPlugin
-api-version: '1.21'
+api-version: '26.2'
 depend: [nodes]
 permissions:
   kitcreator.command.kitchest:
@@ -31,6 +31,7 @@ permissions:
       kitcreator.admin.public: true
       kitcreator.admin.trust: true
       kitcreator.admin.cooldown: true
+      kitcreator.admin.items: true
   kitcreator.admin.inspect:
     description: Allows inspecting kit chest storage state.
     default: op
@@ -69,4 +70,7 @@ permissions:
     default: op
   kitcreator.admin.cooldown:
     description: Allows resetting kit cooldowns.
+    default: op
+  kitcreator.admin.items:
+    description: Allows updating stored custom items to a new version.
     default: op
